@@ -1,365 +1,87 @@
-name: Build Release
+
+name: Build Playit for Intel macOS
 
 on:
-  release:
-    types: [created]
+  workflow_dispatch:
 
-env:
-  # Use docker.io for Docker Hub if empty
-  REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
-  IMAGE_NAME: ${{ github.repository }}
+permissions:
+  contents: read
 
 jobs:
-  # The desktop window links the desktop's X11 and keyboard libraries and loads Vulkan, so it
-  # can't be a static musl build like the CLI. It's built here and packaged with playit on
-  # amd64 and arm64.
-  build_linux_gui:
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: linux gui 64bit
-            # The oldest supported Ubuntu keeps the glibc requirement low.
-            os: blacksmith-4vcpu-ubuntu-2404
-            nfpm_arch: amd64
-          - name: linux gui arm64
-            os: blacksmith-4vcpu-ubuntu-2404-arm
-            nfpm_arch: arm64
-
-    runs-on: ${{ matrix.platform.os }}
-    steps:
-      - uses: useblacksmith/checkout@v1
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install desktop libraries
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev pkg-config
-
-      - name: Build playit-gui
-        run: cargo build --release --locked --package playit-gui
-
-      # Alpine needs a musl build that links dynamically, so the window can load Vulkan and
-      # Wayland at runtime.
-      - name: Build playit-gui for Alpine
-        run: |
-          docker run --rm -v "$PWD":/src -w /src rust:1-alpine sh -c '
-            apk add --no-cache musl-dev g++ libxkbcommon-dev libxcb-dev pkgconf &&
-            RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked \
-              --package playit-gui --target-dir target/alpine &&
-            chown -R '"$(id -u):$(id -g)"' target/alpine'
-
-      - name: Stage playit-gui
-        run: |
-          mkdir -p target/gui/gnu target/gui/musl
-          cp target/release/playit-gui target/gui/gnu/
-          cp target/alpine/release/playit-gui target/gui/musl/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: playit-gui-${{ matrix.platform.nfpm_arch }}
-          path: target/gui/
-
-  build_linux:
-    needs: [build_linux_gui]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: linux 64bit
-            os: blacksmith-4vcpu-ubuntu-2604
-            arch: x86_64-unknown-linux-musl
-            artifact: playit-linux-amd64
-            artifact_cli: playit-cli-linux-amd64
-            nfpm_arch: amd64
-            gui: true
-
-          - name: linux arm64
-            os: blacksmith-4vcpu-ubuntu-2604
-            arch: aarch64-unknown-linux-musl
-            artifact: playit-linux-aarch64
-            artifact_cli: playit-cli-linux-aarch64
-            nfpm_arch: arm64
-            gui: true
-
-          - name: linux arm7
-            os: blacksmith-4vcpu-ubuntu-2604
-            arch: armv7-unknown-linux-gnueabihf
-            artifact: playit-linux-armv7
-            artifact_cli: playit-cli-linux-armv7
-            nfpm_arch: arm7
-            gui: false
-
-          - name: linux 32bit
-            os: blacksmith-4vcpu-ubuntu-2604
-            arch: i686-unknown-linux-gnu
-            artifact: playit-linux-i686
-            artifact_cli: playit-cli-linux-i686
-            nfpm_arch: 386
-            gui: false
-
-    runs-on: ${{ matrix.platform.os }}
-    steps:
-      - uses: useblacksmith/checkout@v1
-
-      - name: build release
-        uses: actions-rs/cargo@v1
-        with:
-          use-cross: true
-          command: build
-          args: --target ${{ matrix.platform.arch }} --release --package playit-cli --package playitd
-
-      - name: Download the desktop window
-        if: matrix.platform.gui
-        uses: actions/download-artifact@v4
-        with:
-          name: playit-gui-${{ matrix.platform.nfpm_arch }}
-          path: target/gui
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-
-      - name: Install nFPM
-        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
-
-      - name: Package Linux artifacts
-        shell: bash
-        run: |
-          if [[ "${{ matrix.platform.gui }}" == "true" ]]; then
-            chmod +x target/gui/gnu/playit-gui target/gui/musl/playit-gui
-            export PLAYIT_GUI_GNU_BIN=target/gui/gnu/playit-gui
-            export PLAYIT_GUI_MUSL_BIN=target/gui/musl/playit-gui
-          fi
-          bash ./build-scripts/package-linux-nfpm.sh \
-            "./target/${{ matrix.platform.arch }}/release/playit-cli" \
-            "./target/${{ matrix.platform.arch }}/release/playitd" \
-            "${{ matrix.platform.nfpm_arch }}"
-
-      - name: Stage Linux release assets
-        shell: bash
-        run: |
-          mkdir -p target/release-assets
-          cp "./target/${{ matrix.platform.arch }}/release/playitd" "target/release-assets/${{ matrix.platform.artifact }}"
-          cp "./target/${{ matrix.platform.arch }}/release/playit-cli" "target/release-assets/${{ matrix.platform.artifact_cli }}"
-          cp target/pkg/* target/release-assets/
-
-      - name: Upload Linux release assets
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          files: target/release-assets/*
-
-  build_windows:
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - name: windows 32bit
-            os: blacksmith-4vcpu-windows-2025
-            arch: i686-pc-windows-msvc
-            artifact: playit-windows-x86
-            artifact_daemon: playitd-windows-x86
-            artifact_tray: playitd-tray-windows-x86
-            artifact_gui: playit-gui-windows-x86
-          - name: windows 64bit
-            os: blacksmith-4vcpu-windows-2025
-            arch: x86_64-pc-windows-msvc
-            artifact: playit-windows-x86_64
-            artifact_daemon: playitd-windows-x86_64
-            artifact_tray: playitd-tray-windows-x86_64
-            artifact_gui: playit-gui-windows-x86_64
-    runs-on: ${{ matrix.platform.os }}
-    steps:
-      - uses: actions/checkout@v3
-
-      - name: Get release
-        id: get_release
-        uses: bruceadams/get-release@v1.2.3
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
-      - name: Setup MSBuild
-        uses: microsoft/setup-msbuild@v1
-
-      - name: Set path for candle and light
-        run: echo "C:\Program Files (x86)\WiX Toolset v3.11\bin" >> $GITHUB_PATH
-        shell: bash
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform.arch }}
-
-      - run: cargo install cargo-wix
-      - run: cargo build --target ${{ matrix.platform.arch }} --release --package playit-cli --package playitd --package playitd-tray --package playit-gui
-      - run: cargo wix --target ${{ matrix.platform.arch }} --package playit-cli --nocapture --output=target/wix/${{ matrix.platform.artifact }}.msi
-
-      # The standalone .exe is the CLI: without an installed service it runs playit in
-      # its own window (portable mode) and walks the user through setup.
-      - name: Upload .exe
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          upload_url: ${{ steps.get_release.outputs.upload_url }}
-          asset_path: ./target/${{ matrix.platform.arch }}/release/playit-cli.exe
-          asset_name: ${{ matrix.platform.artifact }}.exe
-          asset_content_type: application/octet-stream
-
-      - name: Upload daemon .exe
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          upload_url: ${{ steps.get_release.outputs.upload_url }}
-          asset_path: ./target/${{ matrix.platform.arch }}/release/playitd.exe
-          asset_name: ${{ matrix.platform.artifact_daemon }}.exe
-          asset_content_type: application/octet-stream
-
-      # build-scripts/windows-sign.sh repackages these into a signed MSI.
-      - name: Upload tray .exe
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          upload_url: ${{ steps.get_release.outputs.upload_url }}
-          asset_path: ./target/${{ matrix.platform.arch }}/release/playitd-tray.exe
-          asset_name: ${{ matrix.platform.artifact_tray }}.exe
-          asset_content_type: application/octet-stream
-
-      - name: Upload GUI .exe
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          upload_url: ${{ steps.get_release.outputs.upload_url }}
-          asset_path: ./target/${{ matrix.platform.arch }}/release/playit-gui.exe
-          asset_name: ${{ matrix.platform.artifact_gui }}.exe
-          asset_content_type: application/octet-stream
-
-      - name: Upload .msi
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          upload_url: ${{ steps.get_release.outputs.upload_url }}
-          asset_path: ./target/wix/${{ matrix.platform.artifact }}.msi
-          asset_name: ${{ matrix.platform.artifact }}.msi
-          asset_content_type: application/octet-stream
-
-  # Builds the universal (Apple Silicon + Intel) .pkg and standalone tarball. No signing
-  # identities are set, so package-macos.sh skips codesigning and notarization.
-  build_macos:
-    runs-on: blacksmith-6vcpu-macos-26
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Package macOS artifacts
-        run: bash ./build-scripts/package-macos.sh
-
-      - name: Stage macOS release assets
-        shell: bash
-        run: |
-          mkdir -p target/release-assets
-          cp target/macos-release/*/playit-*.pkg target/release-assets/
-          cp target/macos-release/*/playit-macos-universal.tar.gz target/release-assets/
-
-      - name: Upload macOS release assets
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        with:
-          files: target/release-assets/*
-
-  build_docker:
-    runs-on: blacksmith-4vcpu-ubuntu-2604
-    needs: [build_linux]
-    permissions:
-      contents: read
-      packages: write
-      # This is used to complete the identity challenge
-      # with sigstore/fulcio when running outside of PRs.
-      id-token: write
+  build-intel:
+    name: Build Intel macOS Application
+    runs-on: macos-15-intel
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout repository
-        uses: useblacksmith/checkout@v1
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      # Install the cosign tool except on PR
-      # https://github.com/sigstore/cosign-installer
-      - name: Install cosign
-        if: github.event_name != 'pull_request'
-        uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 #v3.5.0
+      - name: Verify Intel runner
+        run: |
+          uname -a
+          test "$(uname -m)" = "x86_64"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          cosign-release: "v2.2.4"
+          targets: x86_64-apple-darwin
 
-      # Set up BuildKit Docker container builder to be able to build
-      # multi-platform images and export cache
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f95db51fddba0c2d1ec667646a06c2ce06100226 # v3.0.0
+      - name: Configure Intel-only packaging
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
 
-      # Set up QEMU so we can build multi arch image
-      # https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@49b3bc8e6bdd4a60e6116a5414239cba5943d3cf # v3.2.0
+          path = Path("build-scripts/package-macos.sh")
+          source = path.read_text()
 
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
-      - name: Log into registry ${{ env.REGISTRY }}
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@343f7c4344506bcbf9b4de18042ae17996df046d # v3.0.0
+          old = "TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)"
+          new = "TARGETS=(x86_64-apple-darwin)"
+
+          if old not in source:
+              raise SystemExit("Could not find expected TARGETS declaration")
+
+          path.write_text(source.replace(old, new, 1))
+          PY
+
+      - name: Build complete macOS application
+        run: bash build-scripts/package-macos.sh
+
+      - name: Verify Intel binaries
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "playit-cli"))')
+
+          APP="target/macos-release/$VERSION/work/root/Applications/playit.app"
+
+          for BIN in \
+            "$APP/Contents/MacOS/playit-gui" \
+            "$APP/Contents/MacOS/playit" \
+            "$APP/Contents/MacOS/playitd" \
+            "$APP/Contents/Helpers/playit-tray.app/Contents/MacOS/playitd-tray"
+          do
+            echo "Checking $BIN"
+            lipo -archs "$BIN"
+            test "$(lipo -archs "$BIN")" = "x86_64"
+          done
+
+      - name: Prepare Intel downloads
+        run: |
+          VERSION=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "playit-cli"))')
+
+          mkdir -p release
+
+          cp "target/macos-release/$VERSION/playit-$VERSION.pkg" \
+            "release/playit-$VERSION-macos-intel.pkg"
+
+          cp "target/macos-release/$VERSION/playit-macos-universal.tar.gz" \
+            "release/playit-macos-intel.tar.gz"
+
+      - name: Upload Intel macOS artifacts
+        uses: actions/upload-artifact@v4
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@96383f45573cb7f253c731d3b3ab81c87ef81934 # v5.0.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', 'master') }}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{version}}
-
-      # Build and push Docker image with Buildx (don't push on PR)
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        id: build-and-push
-        uses: docker/build-push-action@0565240e2d4ab88bba5387d719585280857ece09 # v5.0.0
-        with:
-          context: .
-          file: ci.Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          platforms: "linux/amd64,linux/arm64"
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ github.event.release.tag_name }}
-            REPOSITORY=${{ github.repository }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      # Sign the resulting Docker image digest except on PRs.
-      # This will only write to the public Rekor transparency log when the Docker
-      # repository is public to avoid leaking data.  If you would like to publish
-      # transparency data even for private images, pass --force to cosign below.
-      # https://github.com/sigstore/cosign
-      - name: Sign the published Docker image
-        if: ${{ github.event_name != 'pull_request' }}
-        env:
-          # https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions#using-an-intermediate-environment-variable
-          TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        # This step uses the identity token to provision an ephemeral certificate
-        # against the sigstore community Fulcio instance.
-        run: echo "${TAGS}" | xargs -I {} cosign sign --yes {}@${DIGEST}
+          name: Playit-macOS-Intel-x86_64
+          path: release/*
+          if-no-files-found: error
+          retention-days: 14
